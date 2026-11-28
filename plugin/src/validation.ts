@@ -51,6 +51,9 @@ export function queryErrors(query: TimestralQuery): string[] {
   if (!['forecast', 'summary', 'backtest'].includes(value.mode)) {
     errors.push('Choose a supported output mode.');
   }
+  if (value.quantile !== undefined && !['all', 'p10', 'p50', 'p90'].includes(value.quantile)) {
+    errors.push('Choose a supported forecast output: all quantiles, p90, p50 or p10.');
+  }
   if (value.mode === 'backtest' && !value.backtest) {
     errors.push('Enable historical validation to show the holdout chart.');
   }

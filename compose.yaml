@@ -44,6 +44,19 @@ services:
       timeout: 5s
       retries: 30
 
+  bootstrap:
+    image: python:3.12-alpine
+    depends_on:
+      grafana:
+        condition: service_healthy
+    environment:
+      GRAFANA_URL: http://grafana:3000
+      TIMESTRAL_DATASOURCE_UID: timestral
+    volumes:
+      - ./demo/bootstrap.py:/bootstrap.py:ro
+    entrypoint: ["python", "/bootstrap.py"]
+    restart: "no"
+
 volumes:
   model-cache:
   grafana-data:

@@ -195,6 +195,26 @@ export function QueryEditor(props: Props) {
               }
             />
           </Field>
+          {value.mode === 'forecast' && (
+            <Field
+              label="Forecast output"
+              description="Which forecast series the backend returns"
+              htmlFor={`timestral-quantile-${query.refId}`}
+            >
+              <Combobox
+                width={30}
+                id={`timestral-quantile-${query.refId}`}
+                value={value.quantile}
+                options={[
+                  { value: 'all', label: 'All quantiles' },
+                  { value: 'p90', label: 'p90' },
+                  { value: 'p50', label: 'p50' },
+                  { value: 'p10', label: 'p10' },
+                ]}
+                onChange={(option) => update({ quantile: option.value as TimestralQuery['quantile'] })}
+              />
+            </Field>
+          )}
         </div>
         <div style={hint}>
           Median prediction with a p10–p90 band. Set the dashboard range end to{' '}

@@ -14,19 +14,20 @@ cd grafana-timestral
 docker compose up --build -d --wait
 ```
 
-Open [localhost:3000](http://localhost:3000). The demo includes synthetic data, forecasts and historical validation. It has no login and binds only to localhost. The first start downloads the model. The CPU image is Linux amd64; Apple Silicon uses emulation.
+Open [localhost:3000](http://localhost:3000). The demo includes synthetic data, forecasts, historical validation and a working example alert rule. It has no login and binds only to localhost. The first start downloads the model. The CPU image is Linux amd64; Apple Silicon uses emulation.
 
 ## Use your own Grafana
 
-Requires **Grafana 13+** and **Node 22+** to build the plugin.
+Requires **Grafana 13+**, **Node 22+** and **Go 1.27+** to build the plugin.
 
 1. Build:
    ```sh
    (cd plugin && npm ci && npm run build)
+   (cd plugin && go build -o "dist/gpx_timestral_$(go env GOOS)_$(go env GOARCH)" ./pkg/plugin)
    ```
 2. Copy `plugin/dist/` into Grafana's plugins directory as `antoinerrr-timestral-datasource`. Set `GF_PLUGINS_ALLOW_LOADING_UNSIGNED_PLUGINS=antoinerrr-timestral-datasource` and restart Grafana.
 3. Start the service with [Kubernetes below](#kubernetes) or [Docker](service/README.md#run).
-4. Add a **Timestral** datasource, enter the service URL, and **Save & test**.
+4. Add a **Timestral** datasource, enter the service URL, paste a **Grafana service account token** (see [Alerting](#alerting)), and **Save & test**.
 5. In a **Time series** panel, select Timestral, choose your source datasource and enter its query. Select **6h** and set the dashboard range to `now-18h` → `now+6h`.
 
 The orange line is the median forecast; blue shows P10–P90. **Historical validation** compares a forecast with withheld observations. **Summary statistics** provides values and error scores.
@@ -64,15 +65,89 @@ Compare several historical ranges: **MAE** should beat **Naive MAE**, which repe
 
 The tests used 28 historical six-hour windows per metric. Shorter horizons did not improve the same lead times. **28M** gained less than 1% on four tested signals at roughly 2.3× the compute cost; **5M** remains the default.
 
+## Alerting
+
+The plugin runs a backend, so Grafana-managed alert rules can query it like any panel does. One-time setup:
+
+1. Create a service account with the **Viewer** role (Administration → Service accounts) and add a token for it. Viewer can query every datasource in the org; scope it down with RBAC (`datasources:query` on specific datasource uids) where you need tighter boundaries.
+2. Paste the token into the datasource settings as **Grafana service account token**.
+3. Set **Grafana URL** if the address Grafana advertises for itself is not reachable from the plugin backend (reverse proxies, single sign-on, Kubernetes): for example `http://grafana.monitoring.svc.cluster.local:3000`.
+
+Source datasources need a backend component — all of Grafana's bundled ones have one.
+
+Write rules against a single forecast line: set **Forecast output** to `p90`, `p50` or `p10` in the query editor. The all-quantiles output returns three series per refId, and alert expressions cannot pick between them. Turn historical validation off in alert queries: every evaluation runs a fresh forecast, and validation doubles the work.
+
+```yaml
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: timestral
+    folder: Timestral
+    interval: 5m
+    rules:
+      - uid: demo-forecast-crossing
+        title: Demo signal P90 forecast crosses 38 within 6h
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 0, to: 0 }
+            datasourceUid: timestral
+            model:
+              datasource: { type: antoinerrr-timestral-datasource, uid: timestral }
+              sourceDatasourceUid: demo-signals
+              sourceQuery: { refId: source, scenarioId: predictable_csv_wave }
+              historyHours: 168
+              stepSeconds: 300
+              predictionLength: 72
+              backtest: false
+              mode: forecast
+              quantile: p90
+          - refId: B
+            datasource: { type: __expr__, uid: "-100" }
+            model:
+              type: reduce
+              expression: A
+              reducer: max
+              settings: { mode: dropNN }
+              conditions: []
+              intervalMs: 1000
+              maxDataPoints: 43200
+              orderByTime: STRICT
+              datasource: { type: __expr__, uid: "-100" }
+          - refId: C
+            datasource: { type: __expr__, uid: "-100" }
+            model:
+              type: threshold
+              expression: B
+              conditions:
+                - type: query
+                  evaluator: { type: gt, params: [38] }
+                  operator: { type: and }
+                  query: { params: [C] }
+                  reducer: { type: last, params: [] }
+              datasource: { type: __expr__, uid: "-100" }
+              intervalMs: 1000
+              maxDataPoints: 43200
+        noDataState: OK
+        execErrState: KeepLast
+        for: 0s
+```
+
+`reducer: max` fires when the quantile crosses the threshold anywhere in the horizon; use `last` to fire only when the crossing holds at the horizon's end.
+
+Read it as a forecast crossing: **P90 over the threshold means roughly a one-in-ten modeled chance of breach** within the horizon. For a high-confidence warning, alert on `p10` instead — max(P10) crossing is the 90%-chance signal.
+
+Every evaluation is a fresh forecast (the history window moves each time), so match the group interval to how fast you can actually react. A saturated service answers 503 and the rule errors; keep error handling on **Keep Last State** and raise Grafana's `unified_alerting.timeout` (default 30 s) if evaluations time out. The compose demo provisions a working rule.
+
 ## How it works
 
 ```text
-Grafana datasource → numeric samples → Timestral service → forecast panels
+Grafana datasource → numeric samples → Timestral service → forecast panels and alert rules
 ```
 
-Queries, labels and credentials stay in Grafana. The service receives values and timestamps. Supports up to 16 numeric time series per query; logs, traces, streaming, public dashboards and Grafana-managed alerting are unsupported.
+Queries, labels and credentials stay in Grafana. The service receives values and timestamps. Supports up to 16 numeric time series per query; logs, traces, streaming and public dashboards are unsupported.
 
-For development, run `npm run typecheck && npm test` in `plugin/`. See the [service guide](service/README.md) for its API and tests.
+For development, run `npm run typecheck && npm test && go test ./...` in `plugin/`. See the [service guide](service/README.md) for its API and tests.
 
 ## License
 

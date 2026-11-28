@@ -13,6 +13,7 @@ export interface TimestralQuery extends DataQuery {
   backtest?: boolean;
   backtestLength?: number;
   mode?: 'forecast' | 'summary' | 'backtest';
+  quantile?: 'all' | 'p10' | 'p50' | 'p90';
   min?: number;
   max?: number;
   unit?: string;
@@ -21,10 +22,12 @@ export interface TimestralQuery extends DataQuery {
 
 export interface TimestralOptions extends DataSourceJsonData {
   serviceUrl?: string;
+  grafanaUrl?: string;
 }
 
 export interface TimestralSecureOptions {
   apiToken?: string;
+  grafanaSaToken?: string;
 }
 
 export const queryDefaults = {
@@ -34,6 +37,7 @@ export const queryDefaults = {
   backtest: true,
   backtestLength: 72,
   mode: 'forecast' as const,
+  quantile: 'all' as const,
 };
 
 export interface InputSeries {

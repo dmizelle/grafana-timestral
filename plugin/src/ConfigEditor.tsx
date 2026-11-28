@@ -9,6 +9,7 @@ type Props = DataSourcePluginOptionsEditorProps<TimestralOptions, TimestralSecur
 export function ConfigEditor({ options, onOptionsChange }: Props) {
   const theme = useTheme2();
   const value = options.jsonData.serviceUrl || '';
+  const grafanaUrl = options.jsonData.grafanaUrl || '';
   const error = value ? serviceUrlError(value) : undefined;
   return (
     <div style={{ maxWidth: 800 }}>
@@ -53,6 +54,51 @@ export function ConfigEditor({ options, onOptionsChange }: Props) {
               ...options,
               secureJsonFields: { ...options.secureJsonFields, apiToken: false },
               secureJsonData: { ...options.secureJsonData, apiToken: '' },
+            })
+          }
+        />
+      </Field>
+      <Field
+        label="Grafana URL"
+        description="Used by the plugin backend to reach the Grafana API. Leave empty to use the Grafana App URL."
+      >
+        <Input
+          aria-label="Grafana URL"
+          value={grafanaUrl}
+          placeholder="Optional — defaults to the Grafana App URL"
+          onChange={(event) =>
+            onOptionsChange({ ...options, jsonData: { ...options.jsonData, grafanaUrl: event.currentTarget.value } })
+          }
+          onBlur={() =>
+            onOptionsChange({
+              ...options,
+              jsonData: { ...options.jsonData, grafanaUrl: grafanaUrl.trim().replace(/\/+$/, '') },
+            })
+          }
+        />
+      </Field>
+      <Field
+        label="Grafana service account token"
+        description="Used by the plugin backend to query source datasources. Create a service account with query permission and paste its token."
+      >
+        <SecretInput
+          aria-label="Grafana service account token"
+          type="password"
+          autoComplete="new-password"
+          value={options.secureJsonData?.grafanaSaToken || ''}
+          isConfigured={!!options.secureJsonFields?.grafanaSaToken}
+          placeholder="Grafana service account token"
+          onChange={(event) =>
+            onOptionsChange({
+              ...options,
+              secureJsonData: { ...options.secureJsonData, grafanaSaToken: event.currentTarget.value },
+            })
+          }
+          onReset={() =>
+            onOptionsChange({
+              ...options,
+              secureJsonFields: { ...options.secureJsonFields, grafanaSaToken: false },
+              secureJsonData: { ...options.secureJsonData, grafanaSaToken: '' },
             })
           }
         />

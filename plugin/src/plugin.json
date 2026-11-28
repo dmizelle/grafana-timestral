@@ -4,8 +4,9 @@
   "name": "Timestral Forecasting",
   "id": "antoinerrr-timestral-datasource",
   "metrics": true,
-  "backend": false,
-  "alerting": false,
+  "backend": true,
+  "alerting": true,
+  "executable": "gpx_timestral",
   "annotations": false,
   "info": {
     "description": "Forecast numeric time series from existing Grafana datasources with a self-hosted Timestral service.",
@@ -40,17 +41,5 @@
   "dependencies": {
     "grafanaDependency": ">=13.0.0",
     "plugins": []
-  },
-  "routes": [
-    {
-      "path": "timestral",
-      "url": "{{ .JsonData.serviceUrl }}",
-      "headers": [
-        {
-          "name": "Authorization",
-          "content": "Bearer {{ .SecureJsonData.apiToken }}"
-        }
-      ]
-    }
-  ]
+  }
 }
