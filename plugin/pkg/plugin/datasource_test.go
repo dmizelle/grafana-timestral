@@ -61,7 +61,12 @@ func baseModel() string {
 
 func runQuery(t *testing.T, ds *TimestralDatasource, modelJSON string) backend.DataResponse {
 	t.Helper()
-	res, err := ds.QueryData(context.Background(), queryRequest(modelJSON))
+	return runQueryCtx(t, context.Background(), ds, modelJSON)
+}
+
+func runQueryCtx(t *testing.T, ctx context.Context, ds *TimestralDatasource, modelJSON string) backend.DataResponse {
+	t.Helper()
+	res, err := ds.QueryData(ctx, queryRequest(modelJSON))
 	if err != nil {
 		t.Fatalf("QueryData returned error: %v", err)
 	}
@@ -1210,4 +1215,135 @@ func TestCheckHealthHosted(t *testing.T) {
 			t.Errorf("result = %v (%s)", result.Status, result.Message)
 		}
 	})
+}
+
+func TestExtractSeriesLongFrame(t *testing.T) {
+	var times []time.Time
+	var hosts []string
+	var values []*float64
+	for i := 0; i <= testSlots; i++ {
+		ts := testStart + int64(i)*testStep
+		for _, host := range []string{"a", "b"} {
+			times = append(times, time.Unix(ts, 0).UTC())
+			hosts = append(hosts, host)
+			v := wave(i)
+			if host == "b" {
+				v += 1000
+			}
+			values = append(values, &v)
+		}
+	}
+	frame := data.NewFrame("cpu",
+		data.NewField("Time", nil, times),
+		data.NewField("host", nil, hosts),
+		data.NewField("value", nil, values),
+	)
+	if schema := frame.TimeSeriesSchema(); schema.Type != data.TimeSeriesTypeLong {
+		t.Fatalf("fixture is %s, want a long time-series frame", schema.Type)
+	}
+	grafana, _ := serveGrafana(t, frame)
+	service, captured := serveForecast(t, forecastFixture(t, true, 2))
+	ds := fullDatasource(service.URL, grafana.URL)
+	response := runQuery(t, ds, baseModel())
+	requireNoError(t, response)
+
+	labelA := "cpu \u00B7 value {host=a}"
+	labelB := "cpu \u00B7 value {host=b}"
+	wantNames := []string{labelA, labelA, labelB, labelB}
+	if len(response.Frames) != len(wantNames) {
+		t.Fatalf("frame count = %d, want %d (two all-quantile frames per label value)", len(response.Frames), len(wantNames))
+	}
+	for i, want := range wantNames {
+		if response.Frames[i].Name != want {
+			t.Errorf("frame %d name = %q, want %q", i, response.Frames[i].Name, want)
+		}
+	}
+	var request forecastRequest
+	if err := json.Unmarshal(captured.Body, &request); err != nil {
+		t.Fatalf("decode forecast body: %v", err)
+	}
+	if len(request.Series) != 2 {
+		t.Fatalf("series count = %d, want 2 (one per label value)", len(request.Series))
+	}
+	if request.Series[0].Values[0] == nil || *request.Series[0].Values[0] != wave(0) ||
+		request.Series[1].Values[0] == nil || *request.Series[1].Values[0] != wave(0)+1000 {
+		t.Errorf("first values = %v / %v, want %v / %v (distinct per label value)",
+			request.Series[0].Values[0], request.Series[1].Values[0], wave(0), wave(0)+1000)
+	}
+}
+
+func TestExtractSeriesLatestSampleWins(t *testing.T) {
+	const step = int64(300)
+	start := testStart / step * step
+	end := start + 64*step
+	var times []time.Time
+	var values []*float64
+	add := func(offsetSec int64, value *float64) {
+		times = append(times, time.Unix(start+offsetSec, 0).UTC())
+		values = append(values, value)
+	}
+	// Bucket 0: samples arrive newest first; the older arrivals must not overwrite.
+	add(120, floatPtr(12))
+	add(60, floatPtr(11))
+	add(0, floatPtr(10))
+	// Bucket 1: a null placeholder then a finite sample; the finite sample must win.
+	add(360, nil)
+	add(420, floatPtr(21))
+	// Bucket 2: a finite sample then a null; the null must not clobber it.
+	add(720, floatPtr(61))
+	add(660, nil)
+	// Remaining buckets hold one point each.
+	for k := int64(3); k <= 64; k++ {
+		add(k*step, floatPtr(float64(k)))
+	}
+	frame := data.NewFrame("cpu",
+		data.NewField("Time", nil, times),
+		data.NewField("Value", data.Labels{"__name__": "cpu", "host": "a"}, values),
+	)
+	m := model{StepSeconds: step}
+	extracted, err := extractSeries([]*data.Frame{frame}, &m, step, start, end)
+	if err != nil {
+		t.Fatalf("extractSeries error: %v", err)
+	}
+	if len(extracted.series) != 1 {
+		t.Fatalf("series count = %d, want 1", len(extracted.series))
+	}
+	got := extracted.series[0].Values
+	if len(got) != 65 {
+		t.Fatalf("observations len = %d, want 65", len(got))
+	}
+	want := map[int]float64{0: 12, 1: 21, 2: 61, 3: 3, 64: 64}
+	for index, value := range want {
+		if got[index] == nil || *got[index] != value {
+			t.Errorf("observations[%d] = %v, want %v", index, got[index], value)
+		}
+	}
+	for index, value := range got {
+		if value == nil {
+			t.Errorf("observations[%d] = nil, want a finite value", index)
+		}
+	}
+}
+
+func TestQueryContextCancellation(t *testing.T) {
+	grafana := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		// The server only watches for client disconnects once the request body is consumed.
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-r.Context().Done()
+	}))
+	t.Cleanup(grafana.Close)
+	ds := fullDatasource("http://127.0.0.1:1", grafana.URL)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	response := runQueryCtx(t, ctx, ds, baseModel())
+	if response.Error == nil {
+		t.Fatal("expected a query error when the request context is cancelled")
+	}
+	if len(response.Frames) != 0 {
+		t.Errorf("frames = %d, want 0 on error", len(response.Frames))
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Errorf("cancellation took %v, want a prompt error", elapsed)
+	}
 }
