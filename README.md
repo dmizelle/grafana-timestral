@@ -1,6 +1,6 @@
 # Timestral for Grafana
 
-Forecast your existing metrics with a self-hosted [Mistral Timestral](https://github.com/mistralai/timestral) model. Choose a datasource, enter its usual query, and pick a forecast duration.
+Forecast your existing metrics with a [Mistral Timestral](https://github.com/mistralai/timestral) model, self-hosted or hosted. Choose a datasource, enter its usual query, and pick a forecast duration.
 
 ![Timestral demo](docs/demo.jpg)
 
