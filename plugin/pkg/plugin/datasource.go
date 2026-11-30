@@ -136,6 +136,7 @@ func resolveWindow(nowMs, toMs, step int64, historyHours float64) (start, end in
 type TimestralDatasource struct {
 	serviceURL     string
 	grafanaURL     string
+	apiType        string
 	apiToken       string
 	grafanaSAToken string
 	httpClient     *http.Client
@@ -145,6 +146,7 @@ func NewTimestralDatasource(_ context.Context, settings backend.DataSourceInstan
 	var jsonData struct {
 		ServiceURL string `json:"serviceUrl"`
 		GrafanaURL string `json:"grafanaUrl"`
+		APIType    string `json:"apiType"`
 	}
 	if len(settings.JSONData) > 0 {
 		if err := json.Unmarshal(settings.JSONData, &jsonData); err != nil {
@@ -154,6 +156,7 @@ func NewTimestralDatasource(_ context.Context, settings backend.DataSourceInstan
 	return &TimestralDatasource{
 		serviceURL:     strings.TrimSuffix(jsonData.ServiceURL, "/"),
 		grafanaURL:     strings.TrimSuffix(jsonData.GrafanaURL, "/"),
+		apiType:        jsonData.APIType,
 		apiToken:       settings.DecryptedSecureJSONData["apiToken"],
 		grafanaSAToken: settings.DecryptedSecureJSONData["grafanaSaToken"],
 		httpClient:     &http.Client{},
@@ -368,7 +371,15 @@ type forecastResponse struct {
 	Series           []forecastSeries `json:"series"`
 }
 
+// forecast dispatches to the bundled service or the hosted API based on the apiType setting.
 func (d *TimestralDatasource) forecast(ctx context.Context, m *model, series []inputSeries) (*forecastResponse, error) {
+	if d.apiType == "hosted" {
+		return d.forecastHosted(ctx, m, series)
+	}
+	return d.forecastService(ctx, m, series)
+}
+
+func (d *TimestralDatasource) forecastService(ctx context.Context, m *model, series []inputSeries) (*forecastResponse, error) {
 	body, err := json.Marshal(forecastRequest{
 		Series:           series,
 		StepSeconds:      m.StepSeconds,
@@ -422,6 +433,113 @@ func serviceError(status int, retryAfter string, body []byte) error {
 		message = fmt.Sprintf("%s (Retry-After: %s)", message, retryAfter)
 	}
 	return fmt.Errorf("Timestral: %s", message)
+}
+
+type historyPoint struct {
+	T     int64   `json:"t"`
+	Value float64 `json:"value"`
+}
+
+type hostedRequest struct {
+	Horizon int            `json:"horizon"`
+	History []historyPoint `json:"history"`
+}
+
+type hostedPoint struct {
+	T        int64   `json:"t"`
+	Forecast float64 `json:"forecast"`
+	Low      float64 `json:"low"`
+	High     float64 `json:"high"`
+}
+
+// hostedResponse keeps only the fields the plugin reads; p20-p80, upstream and
+// covariates are ignored.
+type hostedResponse struct {
+	Points []hostedPoint `json:"points"`
+	Model  string        `json:"model"`
+}
+
+func (d *TimestralDatasource) postHosted(ctx context.Context, body []byte) (*http.Response, error) {
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, d.serviceURL+"/api/v1/timeseries/forecast", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	r.Header.Set("Content-Type", "application/json")
+	// The hosted deployment is network-gated; the token header is sent only when configured.
+	if d.apiToken != "" {
+		r.Header.Set("Authorization", "Bearer "+d.apiToken)
+	}
+	return d.httpClient.Do(r)
+}
+
+// forecastHosted fans out one flat-history request per series and maps the responses
+// back into the shared forecastResponse shape so resultFrames is unchanged.
+func (d *TimestralDatasource) forecastHosted(ctx context.Context, m *model, series []inputSeries) (*forecastResponse, error) {
+	started := time.Now()
+	response := &forecastResponse{
+		GeneratedAt: float64(started.Unix()),
+		Series:      make([]forecastSeries, 0, len(series)),
+	}
+	for i := range series {
+		input := &series[i]
+		history := make([]historyPoint, 0, len(input.Timestamps))
+		for j, ts := range input.Timestamps {
+			if value := input.Values[j]; value != nil {
+				history = append(history, historyPoint{T: ts, Value: *value})
+			}
+		}
+		body, err := json.Marshal(hostedRequest{Horizon: int(m.PredictionLength), History: history})
+		if err != nil {
+			return nil, err
+		}
+		resp, err := d.postHosted(ctx, body)
+		if err != nil {
+			return nil, fmt.Errorf("Timestral service request failed: %w", err)
+		}
+		raw, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, serviceError(resp.StatusCode, resp.Header.Get("Retry-After"), raw)
+		}
+		var hosted hostedResponse
+		if err := json.Unmarshal(raw, &hosted); err != nil {
+			return nil, fmt.Errorf("Invalid response from the Timestral service: %w", err)
+		}
+		// An empty forecast would surface as OK/NoData in Grafana alerting; fail loudly instead.
+		if len(hosted.Points) == 0 {
+			return nil, errors.New("The hosted API returned an empty forecast for one of the series.")
+		}
+		if response.Model == "" {
+			response.Model = hosted.Model
+		}
+		out := forecastSeries{ID: input.ID}
+		out.Observed.Timestamps = input.Timestamps
+		out.Observed.Values = input.Values
+		for _, point := range hosted.Points {
+			// The hosted API has no min/max support, so quantiles are clamped client-side.
+			low, mid, high := point.Low, point.Forecast, point.High
+			if m.Min != nil {
+				low = math.Max(low, *m.Min)
+				mid = math.Max(mid, *m.Min)
+				high = math.Max(high, *m.Min)
+			}
+			if m.Max != nil {
+				low = math.Min(low, *m.Max)
+				mid = math.Min(mid, *m.Max)
+				high = math.Min(high, *m.Max)
+			}
+			out.Forecast.Timestamps = append(out.Forecast.Timestamps, point.T)
+			out.Forecast.P10 = append(out.Forecast.P10, low)
+			out.Forecast.P50 = append(out.Forecast.P50, mid)
+			out.Forecast.P90 = append(out.Forecast.P90, high)
+		}
+		response.Series = append(response.Series, out)
+	}
+	response.InferenceSeconds = time.Since(started).Seconds()
+	return response, nil
 }
 
 type bucket struct {
@@ -820,34 +938,94 @@ func (d *TimestralDatasource) CheckHealth(ctx context.Context, _ *backend.CheckH
 	if d.serviceURL == "" {
 		return healthError("Enter the URL of your Timestral inference service. Open the Timestral datasource settings to configure it."), nil
 	}
+	var result *backend.CheckHealthResult
+	if d.apiType == "hosted" {
+		result = d.checkHostedHealth(ctx)
+	} else {
+		result = d.checkServiceHealth(ctx)
+	}
+	if result != nil {
+		return result, nil
+	}
+	return d.checkGrafanaToken(ctx), nil
+}
+
+// checkServiceHealth probes the bundled service readiness endpoint; nil means healthy.
+func (d *TimestralDatasource) checkServiceHealth(ctx context.Context) *backend.CheckHealthResult {
 	status, err := d.get(ctx, d.serviceURL+"/health/ready", "")
 	if err != nil {
-		return healthError(fmt.Sprintf("Cannot connect to the Timestral service at %s: %v. Check that the service is running and the service URL is correct.", d.serviceURL, err)), nil
+		return healthError(fmt.Sprintf("Cannot connect to the Timestral service at %s: %v. Check that the service is running and the service URL is correct.", d.serviceURL, err))
+	}
+	if status == http.StatusServiceUnavailable {
+		return healthError("The service is reachable, but the model is not ready. Allow the first download to finish, then try again.")
 	}
 	if status != http.StatusOK {
-		if status == http.StatusServiceUnavailable {
-			return healthError("The service is reachable, but the model is not ready. Allow the first download to finish, then try again."), nil
-		}
-		return healthError(fmt.Sprintf("The Timestral service returned HTTP %d.", status)), nil
+		return healthError(fmt.Sprintf("The Timestral service returned HTTP %d.", status))
 	}
+	return nil
+}
+
+// checkHostedHealth probes the hosted forecast endpoint with a tiny synthetic request,
+// because the hosted API has no health endpoint; nil means healthy.
+func (d *TimestralDatasource) checkHostedHealth(ctx context.Context) *backend.CheckHealthResult {
+	history := make([]historyPoint, 10)
+	for i := range history {
+		history[i] = historyPoint{T: 1760000000 + int64(i)*300, Value: float64(41 + i)}
+	}
+	body, err := json.Marshal(hostedRequest{Horizon: 1, History: history})
+	if err != nil {
+		return healthError(err.Error())
+	}
+	resp, err := d.postHosted(ctx, body)
+	if err != nil {
+		return healthError(fmt.Sprintf("Cannot connect to the Timestral hosted API at %s: %v. Check the service URL in the datasource settings.", d.serviceURL, err))
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return healthError(fmt.Sprintf("Reading the Timestral hosted API response failed: %v", err))
+	}
+	if resp.StatusCode != http.StatusOK {
+		var payload struct {
+			Detail string `json:"detail"`
+		}
+		_ = json.Unmarshal(raw, &payload)
+		if payload.Detail != "" {
+			return healthError(fmt.Sprintf("The Timestral hosted API returned HTTP %d: %s", resp.StatusCode, payload.Detail))
+		}
+		return healthError(fmt.Sprintf("The Timestral hosted API returned HTTP %d.", resp.StatusCode))
+	}
+	var hosted hostedResponse
+	if err := json.Unmarshal(raw, &hosted); err != nil {
+		return healthError(fmt.Sprintf("The Timestral hosted API returned an invalid response: %v", err))
+	}
+	if len(hosted.Points) == 0 {
+		return healthError("The Timestral hosted API returned no forecast points.")
+	}
+	return nil
+}
+
+// checkGrafanaToken verifies the Grafana service account token; the final Ok result
+// is returned when it is valid.
+func (d *TimestralDatasource) checkGrafanaToken(ctx context.Context) *backend.CheckHealthResult {
 	if d.grafanaSAToken == "" {
-		return healthError("Grafana service account token is not configured. Add it in the datasource settings."), nil
+		return healthError("Grafana service account token is not configured. Add it in the datasource settings.")
 	}
 	grafanaURL := d.resolveGrafanaURL(ctx)
-	status, err = d.get(ctx, grafanaURL+"/api/org", "Bearer "+d.grafanaSAToken)
+	status, err := d.get(ctx, grafanaURL+"/api/org", "Bearer "+d.grafanaSAToken)
 	if err != nil {
-		return healthError(fmt.Sprintf("Cannot reach Grafana at %s: %v. Set the Grafana URL in the datasource settings if Grafana is behind a proxy.", grafanaURL, err)), nil
+		return healthError(fmt.Sprintf("Cannot reach Grafana at %s: %v. Set the Grafana URL in the datasource settings if Grafana is behind a proxy.", grafanaURL, err))
 	}
 	if status == http.StatusUnauthorized || status == http.StatusForbidden {
-		return healthError(fmt.Sprintf("Grafana rejected the service account token (HTTP %d). Check the token's role and expiry, then update it in the datasource settings.", status)), nil
+		return healthError(fmt.Sprintf("Grafana rejected the service account token (HTTP %d). Check the token's role and expiry, then update it in the datasource settings.", status))
 	}
 	if status != http.StatusOK {
-		return healthError(fmt.Sprintf("Grafana returned HTTP %d when checking the service account token.", status)), nil
+		return healthError(fmt.Sprintf("Grafana returned HTTP %d when checking the service account token.", status))
 	}
 	return &backend.CheckHealthResult{
 		Status:  backend.HealthStatusOk,
 		Message: "Timestral service is ready and the Grafana service account token is valid.",
-	}, nil
+	}
 }
 
 func (d *TimestralDatasource) get(ctx context.Context, url, authorization string) (int, error) {

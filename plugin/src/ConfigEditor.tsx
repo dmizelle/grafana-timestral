@@ -1,6 +1,6 @@
 import React from 'react';
 import { DataSourcePluginOptionsEditorProps } from '@grafana/data';
-import { Field, Input, SecretInput, useTheme2 } from '@grafana/ui';
+import { Combobox, Field, Input, SecretInput, useTheme2 } from '@grafana/ui';
 import { TimestralOptions, TimestralSecureOptions } from './types';
 import { serviceUrlError } from './validation';
 
@@ -10,10 +10,28 @@ export function ConfigEditor({ options, onOptionsChange }: Props) {
   const theme = useTheme2();
   const value = options.jsonData.serviceUrl || '';
   const grafanaUrl = options.jsonData.grafanaUrl || '';
+  const apiType = options.jsonData.apiType || 'service';
   const error = value ? serviceUrlError(value) : undefined;
   return (
     <div style={{ maxWidth: 800 }}>
       <h3 style={{ fontSize: 16 }}>Inference service</h3>
+      <Field
+        label="Endpoint type"
+        description="The request and response contract the plugin uses against the service URL."
+        htmlFor="timestral-api-type"
+      >
+        <Combobox
+          id="timestral-api-type"
+          value={apiType}
+          options={[
+            { value: 'service', label: 'Self-hosted service' },
+            { value: 'hosted', label: 'Hosted API' },
+          ]}
+          onChange={(option) =>
+            onOptionsChange({ ...options, jsonData: { ...options.jsonData, apiType: option.value as TimestralOptions['apiType'] } })
+          }
+        />
+      </Field>
       <Field
         label="Service URL"
         description="Reachable from the Grafana server. The Compose demo uses http://timestral:8000."
@@ -104,7 +122,8 @@ export function ConfigEditor({ options, onOptionsChange }: Props) {
         />
       </Field>
       <div style={{ color: theme.colors.text.secondary, fontSize: 12, lineHeight: 1.7 }}>
-        <p>Save &amp; test checks the connection and model readiness. The first startup downloads the model.</p>
+        {apiType === 'service' && <p>Save &amp; test checks the connection and model readiness. The first startup downloads the model.</p>}
+        {apiType === 'hosted' && <p>Save &amp; test probes the endpoint with a one-step forecast.</p>}
         <p>
           Use HTTPS outside a trusted private network. Leave the token empty only when service authentication is
           explicitly disabled.

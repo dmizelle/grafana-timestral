@@ -69,9 +69,13 @@ func runQuery(t *testing.T, ds *TimestralDatasource, modelJSON string) backend.D
 }
 
 func cpuField(name string) *data.Field {
+	return cpuFieldOffset(name, 0)
+}
+
+func cpuFieldOffset(name string, offset float64) *data.Field {
 	values := make([]*float64, testSlots+1)
 	for i := range values {
-		v := wave(i)
+		v := wave(i) + offset
 		values[i] = &v
 	}
 	field := data.NewField(name, data.Labels{"__name__": "cpu", "host": "a"}, values)
@@ -128,6 +132,34 @@ func serveForecast(t *testing.T, response *forecastResponse) (*httptest.Server, 
 	}))
 	t.Cleanup(srv.Close)
 	return srv, captured
+}
+
+func serveHosted(t *testing.T, response *hostedResponse) (*httptest.Server, *[]capturedRequest) {
+	t.Helper()
+	captured := &[]capturedRequest{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		*captured = append(*captured, capturedRequest{Authorization: r.Header.Get("Authorization"), Body: body})
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(response)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, captured
+}
+
+func hostedDatasource(serviceURL, grafanaURL string) *TimestralDatasource {
+	ds := fullDatasource(serviceURL, grafanaURL)
+	ds.apiType = "hosted"
+	return ds
+}
+
+func hostedFixture(horizon int) *hostedResponse {
+	response := &hostedResponse{Model: "timestral-209m", Points: make([]hostedPoint, horizon)}
+	for i := 1; i <= horizon; i++ {
+		p50 := p50At(i)
+		response.Points[i-1] = hostedPoint{T: testEnd + int64(i)*testStep, Forecast: p50, Low: p50 - 3, High: p50 + 3}
+	}
+	return response
 }
 
 func forecastFixture(t *testing.T, withBacktest bool, nSeries int) *forecastResponse {
@@ -829,6 +861,349 @@ func TestCheckHealth(t *testing.T) {
 	})
 	t.Run("missing service account token", func(t *testing.T) {
 		ds := fullDatasource(readyService.URL, orgOK.URL)
+		ds.grafanaSAToken = ""
+		result, _ := ds.CheckHealth(context.Background(), &backend.CheckHealthRequest{})
+		if result.Status != backend.HealthStatusError || !strings.Contains(result.Message, "Grafana service account token is not configured") {
+			t.Errorf("result = %v (%s)", result.Status, result.Message)
+		}
+	})
+}
+
+func TestHostedForecastRequestBody(t *testing.T) {
+	field := cpuField("Value")
+	field.Set(10, nil)
+	grafana, _ := serveGrafana(t, sourceFrame(field))
+	hosted, captured := serveHosted(t, hostedFixture(72))
+	ds := hostedDatasource(hosted.URL, grafana.URL)
+	response := runQuery(t, ds, baseModel())
+	requireNoError(t, response)
+
+	if len(*captured) != 1 {
+		t.Fatalf("request count = %d, want 1", len(*captured))
+	}
+	if auth := (*captured)[0].Authorization; auth != "Bearer svc-token" {
+		t.Errorf("Authorization = %q, want %q", auth, "Bearer svc-token")
+	}
+	var request hostedRequest
+	if err := json.Unmarshal((*captured)[0].Body, &request); err != nil {
+		t.Fatalf("decode hosted body: %v", err)
+	}
+	if request.Horizon != 72 {
+		t.Errorf("horizon = %d, want 72 (predictionLength)", request.Horizon)
+	}
+	if len(request.History) != 180 {
+		t.Fatalf("history len = %d, want 180 finite points (null dropped)", len(request.History))
+	}
+	if request.History[0].T != testStart || request.History[0].Value != wave(0) {
+		t.Errorf("history[0] = {%d, %v}, want {%d, %v}", request.History[0].T, request.History[0].Value, testStart, wave(0))
+	}
+	if request.History[10].T != testStart+11*testStep || request.History[10].Value != wave(11) {
+		t.Errorf("history[10] = {%d, %v}, want grid point 11 after the dropped null", request.History[10].T, request.History[10].Value)
+	}
+	for _, point := range request.History {
+		if point.Value != point.Value {
+			t.Fatal("history contains a non-finite value")
+		}
+	}
+	// The hosted contract has no other request fields.
+	var generic map[string]any
+	dec := json.NewDecoder(bytes.NewReader((*captured)[0].Body))
+	dec.UseNumber()
+	if err := dec.Decode(&generic); err != nil {
+		t.Fatalf("decode generic: %v", err)
+	}
+	if len(generic) != 2 {
+		t.Errorf("request keys = %v, want exactly horizon and history", generic)
+	}
+	if first, ok := generic["history"].([]any)[0].(map[string]any); !ok || len(first) != 2 {
+		t.Errorf("history point keys = %#v, want exactly t and value", first)
+	}
+}
+
+func TestHostedTokenless(t *testing.T) {
+	grafana, _ := serveGrafana(t, sourceFrame(cpuField("Value")))
+	hosted, captured := serveHosted(t, hostedFixture(72))
+	ds := hostedDatasource(hosted.URL, grafana.URL)
+	ds.apiToken = ""
+	response := runQuery(t, ds, baseModel())
+	requireNoError(t, response)
+	if auth := (*captured)[0].Authorization; auth != "" {
+		t.Errorf("Authorization = %q, want none", auth)
+	}
+}
+
+func TestHostedResponseMapping(t *testing.T) {
+	grafana, _ := serveGrafana(t, sourceFrame(cpuField("Value")))
+	hosted := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// The real deployment sends p20-p80, upstream and covariates; the client ignores them.
+		_, _ = w.Write([]byte(`{
+			"points": [
+				{"t": 1600000080, "forecast": 55.5, "low": 50.5, "high": 60.5, "p20": 51.5, "p30": 52.5, "p40": 53.5, "p60": 57.5, "p70": 58.5, "p80": 59.5},
+				{"t": 1600000140, "forecast": 56.5, "low": 51.5, "high": 61.5, "p20": 52.5, "p30": 53.5, "p40": 54.5, "p60": 58.5, "p70": 59.5, "p80": 60.5},
+				{"t": 1600000200, "forecast": 57.5, "low": 52.5, "high": 62.5, "p20": 53.5, "p30": 54.5, "p40": 55.5, "p60": 59.5, "p70": 60.5, "p80": 61.5}
+			],
+			"model": "timestral-209m",
+			"upstream": true,
+			"covariates": []
+		}`))
+	}))
+	t.Cleanup(hosted.Close)
+	before := float64(time.Now().Unix())
+	ds := hostedDatasource(hosted.URL, grafana.URL)
+	response := runQuery(t, ds, baseModel())
+	requireNoError(t, response)
+
+	if len(response.Frames) != 2 {
+		t.Fatalf("frame count = %d, want 2", len(response.Frames))
+	}
+	label := "cpu {__name__=cpu, host=a}"
+	actualFrame, forecastFrame := response.Frames[0], response.Frames[1]
+	if actualFrame.Name != label || forecastFrame.Name != label {
+		t.Errorf("frame names = %q / %q", actualFrame.Name, forecastFrame.Name)
+	}
+	if actualFrame.Fields[0].Len() != 81 {
+		t.Errorf("observed echo visible len = %d, want 81", actualFrame.Fields[0].Len())
+	}
+	if got, want := actualFrame.Fields[0].At(0).(time.Time), time.Unix(testStart+6000, 0).UTC(); !got.Equal(want) {
+		t.Errorf("observed echo start = %v, want %v", got, want)
+	}
+	if got := actualFrame.Fields[1].At(0).(*float64); got == nil || *got != wave(100) {
+		t.Errorf("observed echo value = %v, want %v", got, wave(100))
+	}
+	if forecastFrame.Fields[0].Len() != 3 {
+		t.Fatalf("forecast time len = %d, want 3", forecastFrame.Fields[0].Len())
+	}
+	if got, want := forecastFrame.Fields[0].At(0).(time.Time), time.Unix(1600000080, 0).UTC(); !got.Equal(want) {
+		t.Errorf("forecast start = %v, want %v", got, want)
+	}
+	wantP10 := []float64{50.5, 51.5, 52.5}
+	wantP50 := []float64{55.5, 56.5, 57.5}
+	wantP90 := []float64{60.5, 61.5, 62.5}
+	for i, field := range forecastFrame.Fields[1:] {
+		want := [][]float64{wantP10, wantP50, wantP90}[i]
+		if field.Len() != 3 {
+			t.Fatalf("%s len = %d, want 3", field.Name, field.Len())
+		}
+		for j := 0; j < 3; j++ {
+			if got := field.At(j).(float64); got != want[j] {
+				t.Errorf("%s[%d] = %v, want %v", field.Name, j, got, want[j])
+			}
+		}
+	}
+	custom := forecastFrame.Meta.Custom.(map[string]any)
+	if custom["model"] != "timestral-209m" || custom["revision"] != "" || custom["cacheHit"] != false {
+		t.Errorf("meta custom = %#v", custom)
+	}
+	if diagnostics, ok := custom["diagnostics"].(map[string]any); !ok || len(diagnostics) != 0 {
+		t.Errorf("meta diagnostics = %#v, want nil", custom["diagnostics"])
+	}
+	if generatedAt, ok := custom["generatedAt"].(float64); !ok || generatedAt < before {
+		t.Errorf("meta generatedAt = %#v, want unix seconds >= %v", custom["generatedAt"], before)
+	}
+	if seconds, ok := custom["inferenceSeconds"].(float64); !ok || seconds < 0 {
+		t.Errorf("meta inferenceSeconds = %#v, want >= 0", custom["inferenceSeconds"])
+	}
+
+	t.Run("backtest mode produces no frames", func(t *testing.T) {
+		grafana, _ := serveGrafana(t, sourceFrame(cpuField("Value")))
+		hosted, _ := serveHosted(t, hostedFixture(72))
+		ds := hostedDatasource(hosted.URL, grafana.URL)
+		response := runQuery(t, ds, `{"sourceDatasourceUid":"src-uid","sourceQuery":{"expr":"up"},"historyHours":3,"stepSeconds":60,"predictionLength":72,"backtest":false,"backtestLength":72,"mode":"backtest"}`)
+		requireNoError(t, response)
+		if len(response.Frames) != 0 {
+			t.Errorf("frame count = %d, want 0 (hosted has no backtest)", len(response.Frames))
+		}
+	})
+}
+
+func TestHostedClamping(t *testing.T) {
+	grafana, _ := serveGrafana(t, sourceFrame(cpuField("Value")))
+	hosted := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"points": [
+			{"t": 1600000080, "forecast": 55, "low": 48, "high": 62},
+			{"t": 1600000140, "forecast": 50, "low": 49, "high": 51}
+		], "model": "timestral-209m"}`))
+	}))
+	t.Cleanup(hosted.Close)
+	ds := hostedDatasource(hosted.URL, grafana.URL)
+	response := runQuery(t, ds, `{"sourceDatasourceUid":"src-uid","sourceQuery":{"expr":"up"},"historyHours":3,"stepSeconds":60,"predictionLength":72,"backtest":true,"backtestLength":72,"mode":"forecast","quantile":"all","min":52,"max":58}`)
+	requireNoError(t, response)
+
+	forecastFrame := response.Frames[1]
+	want := map[string][]float64{
+		"Forecast p10": {52, 52},
+		"Forecast p50": {55, 52},
+		"Forecast p90": {58, 52},
+	}
+	for _, field := range forecastFrame.Fields[1:] {
+		expected, ok := want[field.Name]
+		if !ok {
+			t.Fatalf("unexpected field %q", field.Name)
+		}
+		for j, value := range expected {
+			if got := field.At(j).(float64); got != value {
+				t.Errorf("%s[%d] = %v, want %v", field.Name, j, got, value)
+			}
+		}
+		delete(want, field.Name)
+	}
+	if len(want) != 0 {
+		t.Errorf("missing fields: %v", want)
+	}
+}
+
+func TestHostedFanOutOrder(t *testing.T) {
+	grafana, _ := serveGrafana(t, sourceFrame(cpuFieldOffset("Value", 0), cpuFieldOffset("Other", 1000), cpuFieldOffset("Third", 2000)))
+	hosted, captured := serveHosted(t, hostedFixture(72))
+	ds := hostedDatasource(hosted.URL, grafana.URL)
+	response := runQuery(t, ds, baseModel())
+	requireNoError(t, response)
+
+	if len(*captured) != 3 {
+		t.Fatalf("request count = %d, want 3", len(*captured))
+	}
+	offsets := []float64{0, 1000, 2000}
+	for i, request := range *captured {
+		var body hostedRequest
+		if err := json.Unmarshal(request.Body, &body); err != nil {
+			t.Fatalf("request %d decode: %v", i, err)
+		}
+		if body.Horizon != 72 || len(body.History) != 181 {
+			t.Errorf("request %d horizon/history = %d/%d, want 72/181", i, body.Horizon, len(body.History))
+		}
+		if body.History[0].T != testStart || body.History[0].Value != wave(0)+offsets[i] {
+			t.Errorf("request %d first point = {%d, %v}, want series order offset %v", i, body.History[0].T, body.History[0].Value, offsets[i])
+		}
+	}
+	if len(response.Frames) != 6 {
+		t.Errorf("frame count = %d, want 6 (two per series)", len(response.Frames))
+	}
+}
+
+func TestHostedError(t *testing.T) {
+	grafana, _ := serveGrafana(t, sourceFrame(cpuField("Value")))
+	hosted := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{"detail": "Not enough history points."})
+	}))
+	t.Cleanup(hosted.Close)
+	ds := hostedDatasource(hosted.URL, grafana.URL)
+	response := runQuery(t, ds, baseModel())
+	want := "Timestral: Not enough history points."
+	if response.Error == nil || response.Error.Error() != want {
+		t.Errorf("error = %v, want %q", response.Error, want)
+	}
+	if len(response.Frames) != 0 {
+		t.Errorf("frames = %d, want 0 on error", len(response.Frames))
+	}
+}
+
+func TestHostedEmptyForecastIsAnError(t *testing.T) {
+	grafana, _ := serveGrafana(t, sourceFrame(cpuField("Value")))
+	hosted := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(&hostedResponse{Points: []hostedPoint{}, Model: "timestral-209m"})
+	}))
+	t.Cleanup(hosted.Close)
+	ds := hostedDatasource(hosted.URL, grafana.URL)
+	response := runQuery(t, ds, baseModel())
+	want := "The hosted API returned an empty forecast for one of the series."
+	if response.Error == nil || response.Error.Error() != want {
+		t.Errorf("error = %v, want %q", response.Error, want)
+	}
+	if len(response.Frames) != 0 {
+		t.Errorf("frames = %d, want 0 on error", len(response.Frames))
+	}
+}
+
+func TestApiTypeServiceDefault(t *testing.T) {
+	for _, apiType := range []string{"", "service"} {
+		t.Run("apiType "+apiType, func(t *testing.T) {
+			grafana, _ := serveGrafana(t, sourceFrame(cpuField("Value")))
+			service, captured := serveForecast(t, forecastFixture(t, true, 1))
+			ds := fullDatasource(service.URL, grafana.URL)
+			ds.apiType = apiType
+			response := runQuery(t, ds, baseModel())
+			requireNoError(t, response)
+			if captured.Body == nil {
+				t.Fatal("bundled service path was not hit")
+			}
+			custom := response.Frames[0].Meta.Custom.(map[string]any)
+			if custom["model"] != "5M" {
+				t.Errorf("model = %v, want 5M from the bundled service fixture", custom["model"])
+			}
+		})
+	}
+}
+
+func TestCheckHealthHosted(t *testing.T) {
+	orgOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/org" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":1}`))
+	}))
+	t.Cleanup(orgOK.Close)
+
+	t.Run("probe passes then grafana token passes", func(t *testing.T) {
+		hosted, captured := serveHosted(t, hostedFixture(1))
+		ds := hostedDatasource(hosted.URL, orgOK.URL)
+		result, err := ds.CheckHealth(context.Background(), &backend.CheckHealthRequest{})
+		if err != nil {
+			t.Fatalf("CheckHealth error: %v", err)
+		}
+		if result.Status != backend.HealthStatusOk {
+			t.Errorf("status = %v (%s)", result.Status, result.Message)
+		}
+		var probe hostedRequest
+		if err := json.Unmarshal((*captured)[0].Body, &probe); err != nil {
+			t.Fatalf("decode probe: %v", err)
+		}
+		if probe.Horizon != 1 || len(probe.History) != 10 {
+			t.Errorf("probe horizon/history = %d/%d, want 1/10", probe.Horizon, len(probe.History))
+		}
+		first, last := probe.History[0], probe.History[9]
+		if first.T != 1760000000 || first.Value != 41 || last.T != 1760002700 || last.Value != 50 {
+			t.Errorf("probe history = {%d,%v}..{%d,%v}, want {1760000000,41}..{1760002700,50}", first.T, first.Value, last.T, last.Value)
+		}
+		if auth := (*captured)[0].Authorization; auth != "Bearer svc-token" {
+			t.Errorf("probe Authorization = %q, want %q", auth, "Bearer svc-token")
+		}
+	})
+	t.Run("hosted unreachable", func(t *testing.T) {
+		ds := hostedDatasource("http://127.0.0.1:1", orgOK.URL)
+		result, _ := ds.CheckHealth(context.Background(), &backend.CheckHealthRequest{})
+		if result.Status != backend.HealthStatusError || !strings.Contains(result.Message, "Cannot connect to the Timestral hosted API") {
+			t.Errorf("result = %v (%s)", result.Status, result.Message)
+		}
+	})
+	t.Run("non-200 with detail", func(t *testing.T) {
+		hosted := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"detail": "Invalid horizon."})
+		}))
+		t.Cleanup(hosted.Close)
+		ds := hostedDatasource(hosted.URL, orgOK.URL)
+		result, _ := ds.CheckHealth(context.Background(), &backend.CheckHealthRequest{})
+		if result.Status != backend.HealthStatusError ||
+			!strings.Contains(result.Message, "HTTP 400") || !strings.Contains(result.Message, "Invalid horizon.") {
+			t.Errorf("result = %v (%s)", result.Status, result.Message)
+		}
+	})
+	t.Run("200 without points", func(t *testing.T) {
+		hosted := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"points": [], "model": "timestral-209m"}`))
+		}))
+		t.Cleanup(hosted.Close)
+		ds := hostedDatasource(hosted.URL, orgOK.URL)
+		result, _ := ds.CheckHealth(context.Background(), &backend.CheckHealthRequest{})
+		if result.Status != backend.HealthStatusError || !strings.Contains(result.Message, "returned no forecast points") {
+			t.Errorf("result = %v (%s)", result.Status, result.Message)
+		}
+	})
+	t.Run("missing service account token", func(t *testing.T) {
+		hosted, _ := serveHosted(t, hostedFixture(1))
+		ds := hostedDatasource(hosted.URL, orgOK.URL)
 		ds.grafanaSAToken = ""
 		result, _ := ds.CheckHealth(context.Background(), &backend.CheckHealthRequest{})
 		if result.Status != backend.HealthStatusError || !strings.Contains(result.Message, "Grafana service account token is not configured") {

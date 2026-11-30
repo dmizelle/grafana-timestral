@@ -47,6 +47,16 @@ The [manifest](deploy/kubernetes.yaml) runs **5M**, requests **2 CPU / 2 GiB**, 
 
 CI publishes the smoke-tested image to **`ghcr.io/antoinerrr/grafana-timestral:latest`** after changes to `main`. A **`sha-<commit>`** tag is also available for reproducible deployments.
 
+## Hosted inference
+
+The service URL can point at a hosted forecast API instead of a deployment of the service. Set **Endpoint type** to **Hosted API**. The plugin sends one request per series to `POST {url}/api/v1/timeseries/forecast`:
+
+```json
+{"horizon": 72, "history": [{"t": 1760000000, "value": 41}]}
+```
+
+Each returned point's `low`, `forecast` and `high` become p10, p50 and p90. Bounds are applied client-side, Save & test probes the endpoint with a one-step forecast, and no API token is sent unless you configure one. Historical validation needs held-out observations, which the hosted API does not return: backtest output is empty, and summary statistics show forecast values without validation scores.
+
 ## Settings by metric
 
 Start with **5M, 7 days of history, 5-minute samples, 6h ahead and validation on**. These are starting points from our tests, not universal optima.

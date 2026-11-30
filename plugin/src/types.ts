@@ -23,6 +23,7 @@ export interface TimestralQuery extends DataQuery {
 export interface TimestralOptions extends DataSourceJsonData {
   serviceUrl?: string;
   grafanaUrl?: string;
+  apiType?: 'service' | 'hosted';
 }
 
 export interface TimestralSecureOptions {
