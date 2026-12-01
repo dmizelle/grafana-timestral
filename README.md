@@ -57,6 +57,8 @@ The service URL can point at a hosted forecast API instead of a deployment of th
 
 Each returned point's `low`, `forecast` and `high` become p10, p50 and p90. Bounds are applied client-side, Save & test probes the endpoint with a one-step forecast, and no API token is sent unless you configure one. Historical validation needs held-out observations, which the hosted API does not return: backtest output is empty, and summary statistics show forecast values without validation scores.
 
+Try it without the model container: `docker compose -f compose.hosted.yaml up --build -d --wait` starts Grafana with the plugin and a datasource pointed at the hosted endpoint in `demo/provisioning-hosted/datasources/default.yaml`; edit that file to change the endpoint. It listens on [localhost:3300](http://localhost:3300) so it can run alongside the full demo.
+
 ## Settings by metric
 
 Start with **5M, 7 days of history, 5-minute samples, 6h ahead and validation on**. These are starting points from our tests, not universal optima.
@@ -100,7 +102,7 @@ groups:
         condition: C
         data:
           - refId: A
-            relativeTimeRange: { from: 0, to: 0 }
+            relativeTimeRange: { from: 3600, to: 0 }
             datasourceUid: timestral
             model:
               datasource: { type: antoinerrr-timestral-datasource, uid: timestral }
@@ -113,7 +115,9 @@ groups:
               mode: forecast
               quantile: p90
           - refId: B
-            datasource: { type: __expr__, uid: "-100" }
+            relativeTimeRange: { from: 3600, to: 0 }
+            datasourceUid: __expr__
+            datasource: { type: __expr__, uid: __expr__ }
             model:
               type: reduce
               expression: A
@@ -123,9 +127,11 @@ groups:
               intervalMs: 1000
               maxDataPoints: 43200
               orderByTime: STRICT
-              datasource: { type: __expr__, uid: "-100" }
+              datasource: { type: __expr__, uid: __expr__ }
           - refId: C
-            datasource: { type: __expr__, uid: "-100" }
+            relativeTimeRange: { from: 3600, to: 0 }
+            datasourceUid: __expr__
+            datasource: { type: __expr__, uid: __expr__ }
             model:
               type: threshold
               expression: B
@@ -135,7 +141,7 @@ groups:
                   operator: { type: and }
                   query: { params: [C] }
                   reducer: { type: last, params: [] }
-              datasource: { type: __expr__, uid: "-100" }
+              datasource: { type: __expr__, uid: __expr__ }
               intervalMs: 1000
               maxDataPoints: 43200
         noDataState: OK

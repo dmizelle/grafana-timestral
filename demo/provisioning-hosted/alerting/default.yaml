@@ -1,0 +1,90 @@
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: timestral-demo
+    folder: Timestral
+    interval: 5m
+    rules:
+      - uid: timestral-demo-crossing
+        title: Demo signal P90 forecast crosses 38 within 6h
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 3600
+              to: 0
+            datasourceUid: timestral
+            model:
+              datasource:
+                type: antoinerrr-timestral-datasource
+                uid: timestral
+              intervalMs: 300000
+              maxDataPoints: 2016
+              sourceDatasourceUid: demo-signals
+              sourceQuery:
+                refId: source
+                scenarioId: predictable_csv_wave
+                csvWave:
+                  - name: Demo signal
+                    timeStep: 300
+                    valuesCSV: >-
+                      20,20,20,20,21,22,23,24,26,28,30,32,34,36,38,40,39,38,37,36,34,32,30,28
+              historyHours: 168
+              stepSeconds: 300
+              predictionLength: 72
+              backtest: false
+              mode: forecast
+              quantile: p90
+          - refId: B
+            relativeTimeRange:
+              from: 3600
+              to: 0
+            datasourceUid: __expr__
+            datasource:
+              type: __expr__
+              uid: __expr__
+            model:
+              conditions: []
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              orderByTime: STRICT
+              reducer: max
+              settings:
+                mode: dropNN
+              type: reduce
+          - refId: C
+            relativeTimeRange:
+              from: 3600
+              to: 0
+            datasourceUid: __expr__
+            datasource:
+              type: __expr__
+              uid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params: [38]
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params: [C]
+                  reducer:
+                    params: []
+                    type: last
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: B
+              intervalMs: 1000
+              maxDataPoints: 43200
+              type: threshold
+        noDataState: OK
+        execErrState: KeepLast
+        for: 0s
+        isPaused: false

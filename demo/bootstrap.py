@@ -61,11 +61,9 @@ def main():
         {"name": TOKEN_NAME, "secondsToLive": None},
     )[1]
 
-    call(
-        "PATCH",
-        f"/api/datasources/uid/{DATASOURCE_UID}",
-        {"secureJsonData": {"grafanaSaToken": token["key"]}},
-    )
+    datasource = call("GET", f"/api/datasources/uid/{DATASOURCE_UID}")[1]
+    datasource.setdefault("secureJsonData", {})["grafanaSaToken"] = token["key"]
+    call("PUT", f"/api/datasources/uid/{DATASOURCE_UID}", datasource)
     print("Timestral datasource is ready for backend queries.")
 
 

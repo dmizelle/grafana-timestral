@@ -17,5 +17,6 @@ RUN npm run build
 FROM grafana/grafana:13.0.2
 COPY --from=plugin /plugin/dist /opt/grafana/plugins/antoinerrr-timestral-datasource
 COPY --from=backend /out/ /opt/grafana/plugins/antoinerrr-timestral-datasource/
-COPY demo/provisioning /etc/grafana/provisioning
+ARG PROVISIONING_DIR=demo/provisioning
+COPY ${PROVISIONING_DIR} /etc/grafana/provisioning
 COPY demo/timestral.json /etc/grafana/dashboards/timestral.json

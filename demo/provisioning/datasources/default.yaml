@@ -9,5 +9,6 @@ datasources:
     type: antoinerrr-timestral-datasource
     access: proxy
     isDefault: true
+    editable: true
     jsonData:
       serviceUrl: http://timestral:8000

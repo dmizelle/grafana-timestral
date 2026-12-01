@@ -1,0 +1,15 @@
+apiVersion: 1
+datasources:
+  - name: Demo signals
+    uid: demo-signals
+    type: grafana-testdata-datasource
+    access: proxy
+  - name: Timestral
+    uid: timestral
+    type: antoinerrr-timestral-datasource
+    access: proxy
+    isDefault: true
+    editable: true
+    jsonData:
+      serviceUrl: https://timestral-web.cheetah-koi.ts.net
+      apiType: hosted
